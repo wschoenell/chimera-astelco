@@ -1,92 +1,67 @@
-#! /usr/bin/env python
-# -*- coding: iso-8859-1 -*-
+# SPDX-FileCopyrightText: 2006-present Paulo Henrique Silva <ph.silva@gmail.com>
+# SPDX-FileCopyrightText: 2015-present Tiago Ribeiro de Souza <tiago.astro@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-or-later
 
-# chimera - observatory automation system
-# Copyright (C) 2006-2007  P. Henrique Silva <henrique@astro.ufsc.br>
+"""ASTELCO dome driver (TSI/TPL2 protocol)."""
 
-# This program is free software; you can redistribute it and/or
-# modify it under the terms of the GNU General Public License
-# as published by the Free Software Foundation; either version 2
-# of the License, or (at your option) any later version.
-
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-
-# You should have received a copy of the GNU General Public License
-# along with this program; if not, write to the Free Software
-# Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA
-# 02110-1301, USA.
-
-import os
-import time
 import threading
-import copy
-import numpy as np
+import time
 
-from chimera.util.coord import Coord
-from chimera.util.position import Position
-from chimera.interfaces.dome import DomeStatus
-from chimera.instruments.dome import DomeBase
-from chimera.interfaces.dome import Mode, InvalidDomePositionException
-
-from chimera.core.lock import lock
 from chimera.core.exceptions import ObjectNotFoundException
-from chimera.core.constants import SYSTEM_CONFIG_DIRECTORY
+from chimera.core.lock import lock
+from chimera.instruments.dome import DomeBase
+from chimera.interfaces.dome import (
+    DomeStatus,
+    InvalidDomePositionException,
+    Mode,
+)
+from chimera.util.position import Position
 
-from astelcoexceptions import AstelcoException, AstelcoDomeException
+from chimera_astelco.instruments.astelcoexceptions import (
+    AstelcoDomeException,
+    AstelcoException,
+)
 
 
 class AstelcoDome(DomeBase):
-    '''
+    """
     AstelcoDome interfaces chimera with TSI system to control dome.
-    '''
+    """
 
-    __config__ = {"maxidletime": 90.,
-                  "stabilization_time": 5.,
-                  'tpl': '/TPL/0'}
+    __config__ = {
+        "maxidletime": 90.0,
+        "stabilization_time": 5.0,
+        "tpl": "/TPL/0",
+    }
 
     def __init__(self):
         DomeBase.__init__(self)
 
         self._position = 0
         self._slewing = False
-        self._maxSlewTime = 300.
+        self._max_slew_time = 300.0
 
         self._syncmode = 0
 
-        self._slitOpen = False
-        self._slitMoving = False
+        self._slit_open = False
+        self._slit_moving = False
 
         self._abort = threading.Event()
 
-        self._errorNo = 0
-
-        self._errorString = ""
-
-        # debug log
-        self._debugLog = None
-
-        try:
-            self._debugLog = open(os.path.join(SYSTEM_CONFIG_DIRECTORY,
-                                               "astelcodome-debug.log"), "w")
-        except IOError, e:
-            self.log.warning("Could not create astelco debug file (%s)" % str(e))
+        self._error_no = 0
+        self._error_string = ""
 
     def __start__(self):
-
-        self.setHz(1. / self["maxidletime"])
+        self.set_hz(1.0 / self["maxidletime"])
 
         self.open()
 
-        tpl = self.getTPL()
+        tpl = self.get_tpl()
         # Reading position
-        self._position = tpl.getobject('POSITION.HORIZONTAL.DOME')
-        self._slitOpen = tpl.getobject('AUXILIARY.DOME.REALPOS') > 0
-        self._slitPos = tpl.getobject('AUXILIARY.DOME.REALPOS')
-        self._syncmode = tpl.getobject('POINTING.SETUP.DOME.SYNCMODE')
-        self._tel = self.getTelescope()
+        self._position = tpl.getobject("POSITION.HORIZONTAL.DOME")
+        self._slit_open = tpl.getobject("AUXILIARY.DOME.REALPOS") > 0
+        self._slit_pos = tpl.getobject("AUXILIARY.DOME.REALPOS")
+        self._syncmode = tpl.getobject("POINTING.SETUP.DOME.SYNCMODE")
 
         if self._syncmode == 0:
             self._mode = Mode.Stand
@@ -95,373 +70,320 @@ class AstelcoDome(DomeBase):
 
         return True
 
-    def __stop__(self):  # converted to Astelco
-        if self.isSlewing():
-            self.abortSlew()
+    def __stop__(self):
+        if self.is_slewing():
+            self.abort_slew()
 
         return True
 
     @lock
-    def slewToAz(self, az):
+    def slew_to_az(self, az: float) -> None:
         # Astelco Dome will only enable slew if it is not tracking
-        # If told to slew I will check if the dome is syncronized with
-        # with the telescope. If it is not it¡ will wait until it gets
+        # If told to slew I will check if the dome is synchronized with
+        # the telescope. If it is not, it will wait until it gets
         # in sync or timeout...
 
-        if self.getMode() == Mode.Track:
-            raise AstelcoDomeException('Dome is in track mode... Slew is completely controled by AsTelOS...')
-            # self.log.warning('Dome is in track mode... Slew is completely controled by AsTelOS...')
-            # self.slewBegin(az)
-            #
-            # start_time = time.time()
-            # self._abort.clear()
-            # self._slewing = True
-            # caz = self.getAz()
-            #
-            # while self.isSlewing():
-            #     # time.sleep(1.0)
-            #     if time.time() > (start_time + self._maxSlewTime):
-            #         self.log.warning('Dome syncronization timed-out...')
-            #         self.slewComplete(self.getAz(), DomeStatus.TIMEOUT)
-            #         return 0
-            #     elif self._abort.isSet():
-            #         self._slewing = False
-            #         self.slewComplete(self.getAz(), DomeStatus.ABORTED)
-            #         return 0
-            #     elif abs(caz - self.getAz()) < 1e-6:
-            #         self._slewing = False
-            #         self.slewComplete(self.getAz(), DomeStatus.OK)
-            #         return 0
-            #     else:
-            #         caz = self.getAz()
-            #
-            # self.slewComplete(self.getAz(), DomeStatus.OK)
+        if self.get_mode() == Mode.Track:
+            raise AstelcoDomeException(
+                "Dome is in track mode... Slew is completely controlled by AsTelOS..."
+            )
         else:
-            self.log.info('Slewing to %f...' % az)
+            az = float(az)
+            self.log.info(f"Slewing to {az}...")
 
             start_time = time.time()
             self._abort.clear()
             self._slewing = True
-            current_az = self.getAz()
+            current_az = self.get_az()
 
-            tpl = self.getTPL()
+            tpl = self.get_tpl()
 
-            self.slewBegin(az)
-            cmdid = tpl.set('POSITION.INSTRUMENTAL.DOME[0].TARGETPOS', '%f' % az)
-            reference_alt = Coord.fromD(0.)
-            desired_position = Position.fromAltAz(reference_alt,
-                                                  az)
+            self.slew_begin(az)
+            cmdid = tpl.set("POSITION.INSTRUMENTAL.DOME[0].TARGETPOS", f"{az:f}")
+            reference_alt = 0.0
+            desired_position = Position.from_alt_az(reference_alt, az)
             # Wait for command to be completed
-            cmd = tpl.getCmd(cmdid)
+            cmd = tpl.get_cmd(cmdid)
             while not cmd.complete:
-                if time.time() > (start_time + self._maxSlewTime):
-                    self.log.warning('Dome syncronization timed-out...')
-                    self.slewComplete(self.getAz(), DomeStatus.ABORTED)
-                    return 0
-                cmd = tpl.getCmd(cmdid)
+                if time.time() > (start_time + self._max_slew_time):
+                    self.log.warning("Dome synchronization timed-out...")
+                    self.slew_complete(self.get_az(), DomeStatus.ABORTED)
+                    return
+                cmd = tpl.get_cmd(cmdid)
 
-            # time.sleep(self['stabilization_time'])
             # Wait dome arrive on desired position
-
             while True:
-
-                current_position = Position.fromAltAz(reference_alt,
-                                                      current_az)
-                if time.time() > (start_time + self._maxSlewTime):
-                    self.slewComplete(self.getAz(), DomeStatus.ABORTED)
-                    raise AstelcoDomeException('Dome syncronization timed-out...')
-                elif self._abort.isSet():
+                current_position = Position.from_alt_az(reference_alt, current_az)
+                if time.time() > (start_time + self._max_slew_time):
+                    self.slew_complete(self.get_az(), DomeStatus.ABORTED)
+                    raise AstelcoDomeException("Dome synchronization timed-out...")
+                elif self._abort.is_set():
                     self._slewing = False
-                    tpl.set('POSITION.INSTRUMENTAL.DOME[0].TARGETPOS', current_az)
-                    self.slewComplete(self.getAz(), DomeStatus.ABORTED)
-                    return 0
-                elif abs(current_position.angsep(desired_position)) < tpl.getobject(
-                        'POINTING.SETUP.DOME.MAX_DEVIATION') * 2.0:
+                    tpl.set("POSITION.INSTRUMENTAL.DOME[0].TARGETPOS", current_az)
+                    self.slew_complete(self.get_az(), DomeStatus.ABORTED)
+                    return
+                elif (
+                    abs(float(current_position.angsep(desired_position)))
+                    < tpl.getobject("POINTING.SETUP.DOME.MAX_DEVIATION") * 2.0
+                ):
                     self._slewing = False
-                    self.slewComplete(self.getAz(), DomeStatus.OK)
-                    return 0
+                    self.slew_complete(self.get_az(), DomeStatus.OK)
+                    return
                 else:
-                    current_az = self.getAz()
-
-            self.slewComplete(self.getAz(), DomeStatus.OK)
+                    current_az = self.get_az()
 
     @lock
-    def syncWithTel(self):
-        self.syncBegin()
+    def sync_with_tel(self):
+        self.sync_begin()
 
-        self.log.debug('[sync] Check if dome is in sync with telescope')
+        self.log.debug("[sync] Check if dome is in sync with telescope")
 
-        if self.getMode() == Mode.Track:
-            self.log.warning('Dome is in track mode... Slew is completely controled by AsTelOS...'
-                             'Waiting for dome to reach expected position')
+        if self.get_mode() == Mode.Track:
+            self.log.warning(
+                "Dome is in track mode... Slew is completely controlled by "
+                "AsTelOS... Waiting for dome to reach expected position"
+            )
 
             start_time = time.time()
 
-            tpl = self.getTPL()
-            ref_altitude = Coord.fromD(0.)
-            target_az = Coord.fromD(tpl.getobject('POSITION.INSTRUMENTAL.DOME[0].TARGETPOS'))
-            target_position = Position.fromAltAz(ref_altitude,
-                                                 target_az)
+            tpl = self.get_tpl()
+            ref_altitude = 0.0
+            target_az = tpl.getobject("POSITION.INSTRUMENTAL.DOME[0].TARGETPOS")
+            target_position = Position.from_alt_az(ref_altitude, target_az)
             while True:
-                current_az = self.getAz()
-                current_position = Position.fromAltAz(ref_altitude,
-                                                      current_az)
-                self.log.debug('Current az: %s | Target az: %s' % (current_az.toDMS(), target_az.toDMS()))
-                if time.time() > (start_time + self._maxSlewTime):
-                    if abs(target_position.angsep(current_position).D) < tpl.getobject(
-                            'POINTING.SETUP.DOME.MAX_DEVIATION') * 4.0:
+                current_az = self.get_az()
+                current_position = Position.from_alt_az(ref_altitude, current_az)
+                self.log.debug(f"Current az: {current_az} | Target az: {target_az}")
+                if time.time() > (start_time + self._max_slew_time):
+                    if (
+                        abs(float(target_position.angsep(current_position)))
+                        < tpl.getobject("POINTING.SETUP.DOME.MAX_DEVIATION") * 4.0
+                    ):
                         self.log.warning("[sync] Dome too far from target position!")
                         break
                     else:
-                        self.syncComplete()
+                        self.sync_complete()
                         raise AstelcoDomeException("Dome synchronization timed-out")
-                elif abs(target_position.angsep(current_position).D) < tpl.getobject(
-                        'POINTING.SETUP.DOME.MAX_DEVIATION') * 2.0:
+                elif (
+                    abs(float(target_position.angsep(current_position)))
+                    < tpl.getobject("POINTING.SETUP.DOME.MAX_DEVIATION") * 2.0
+                ):
                     break
 
-        self.syncComplete()
-        self.log.debug('[sync] Dome in sync')
+        self.sync_complete()
+        self.log.debug("[sync] Dome in sync")
 
     @lock
     def stand(self):
         self.log.debug("[mode] standing...")
-        tpl = self.getTPL()
-        tpl.set('POINTING.SETUP.DOME.SYNCMODE', 0)
-        self._syncmode = tpl.getobject('POINTING.SETUP.DOME.SYNCMODE')
+        tpl = self.get_tpl()
+        tpl.set("POINTING.SETUP.DOME.SYNCMODE", 0)
+        self._syncmode = tpl.getobject("POINTING.SETUP.DOME.SYNCMODE")
         self._mode = Mode.Stand
 
     @lock
     def track(self):
         self.log.debug("[mode] tracking...")
-        tpl = self.getTPL()
-        tpl.set('POINTING.SETUP.DOME.SYNCMODE', 4)
-        self._syncmode = tpl.getobject('POINTING.SETUP.DOME.SYNCMODE')
+        tpl = self.get_tpl()
+        tpl.set("POINTING.SETUP.DOME.SYNCMODE", 4)
+        self._syncmode = tpl.getobject("POINTING.SETUP.DOME.SYNCMODE")
         self._mode = Mode.Track
 
+    def is_slewing(self) -> bool:
+        tpl = self.get_tpl()
+        motion_state = tpl.getobject("TELESCOPE.MOTION_STATE")
+        return motion_state != 11
 
-    def isSlewing(self):
-
-        tpl = self.getTPL()
-        motionState = tpl.getobject('TELESCOPE.MOTION_STATE')
-        return (motionState != 11)
-
-    def abortSlew(self):
+    def abort_slew(self) -> None:
         self._abort.set()
 
     @lock
-    def getAz(self):
-
-        tpl = self.getTPL()
-        ret = tpl.getobject('POSITION.INSTRUMENTAL.DOME[0].CURRPOS')
+    def get_az(self) -> float:
+        tpl = self.get_tpl()
+        ret = tpl.getobject("POSITION.INSTRUMENTAL.DOME[0].CURRPOS")
         if ret:
             self._position = ret
         elif not self._position:
-            self._position = 0.
+            self._position = 0.0
 
-        return Coord.fromD(self._position)
+        return float(self._position)
 
     @lock
-    def getAzOffset(self):
+    def get_az_offset(self) -> float:
+        tpl = self.get_tpl()
+        return tpl.getobject("POSITION.INSTRUMENTAL.DOME[0].OFFSET")
 
-        tpl = self.getTPL()
-        ret = tpl.getobject('POSITION.INSTRUMENTAL.DOME[0].OFFSET')
-
-        return Coord.fromD(ret)
-
-    def getMode(self):
-
-        tpl = self.getTPL()
-        syncmode = tpl.getobject('POINTING.SETUP.DOME.SYNCMODE')
+    def get_mode(self) -> Mode:
+        tpl = self.get_tpl()
+        syncmode = tpl.getobject("POINTING.SETUP.DOME.SYNCMODE")
 
         return Mode.Stand if syncmode == 0 else Mode.Track
 
     @lock
     def open(self):
-
         try:
-            tpl = self.getTPL()
-            tpl.get('SERVER.INFO.DEVICE')
-            self.log.debug(tpl.getobject('SERVER.UPTIME'))
-        except:
-            raise AstelcoException("Error while opening %s." % self["device"])
+            tpl = self.get_tpl()
+            tpl.get("SERVER.INFO.DEVICE")
+            self.log.debug(tpl.getobject("SERVER.UPTIME"))
+        except Exception:
+            raise AstelcoException(f"Error while opening {self['device']}.")
 
         return True
 
     @lock
-    def openSlit(self):
-
+    def open_slit(self):
         # check slit condition
-
-        if self.slitMoving():
-            raise AstelcoException('Slit already opening...')
-        elif self.isSlitOpen():
-            self.log.info('Slit already opened...')
+        if self.slit_moving():
+            raise AstelcoException("Slit already opening...")
+        elif self.is_slit_open():
+            self.log.info("Slit already opened...")
             return 0
 
         self._abort.clear()
-        tpl = self.getTPL()
+        tpl = self.get_tpl()
 
-        cmdid = tpl.set('AUXILIARY.DOME.TARGETPOS', 2, wait=False)
+        cmdid = tpl.set("AUXILIARY.DOME.TARGETPOS", 2, wait=False)
 
         time_start = time.time()
 
-        cmd = tpl.getCmd(cmdid)
-        cmdComplete = False
+        cmd = tpl.get_cmd(cmdid)
         while not cmd.complete:
-
-            if self._abort.isSet():
+            if self._abort.is_set():
                 return DomeStatus.ABORTED
-            elif time.time() > time_start + self._maxSlewTime:
-                return DomeStatus.TIMEOUT
+            elif time.time() > time_start + self._max_slew_time:
+                return DomeStatus.ABORTED
 
-            cmd = tpl.getCmd(cmdid)
-        self.log.debug('Command complete... Waiting while slit opens...')
+            cmd = tpl.get_cmd(cmdid)
+        self.log.debug("Command complete... Waiting while slit opens...")
         time_start = time.time()
 
-        while not self.isSlitOpen():
-            if time.time() > time_start + self._maxSlewTime:
-                return DomeStatus.TIMEOUT
-
+        while not self.is_slit_open():
+            if time.time() > time_start + self._max_slew_time:
+                return DomeStatus.ABORTED
 
         return DomeStatus.OK
 
-        # realpos = tpl.getobject('AUXILIARY.DOME.REALPOS')
-        #
-        # if realpos == 1:
-        #     return DomeStatus.OK
-        #
-        # self.log.warning('Slit opened! Opening Flap...')
+    def open_flap(self):
+        if not self.is_slit_open():
+            self.log.warning("Slit is closed. Cannot open Flap.")
+            raise InvalidDomePositionException(
+                "Cannot open dome flap with slit closed."
+            )
 
-    def openFlap(self):
-
-        if not self.isSlitOpen():
-            self.log.warning('Slit is closed. Cannot open Flap.')
-            raise InvalidDomePositionException("Cannot open dome flap with slit closed.")
-
-        tpl = self.getTPL()
-        cmdid = tpl.set('AUXILIARY.DOME.TARGETPOS', 4, wait=False)
-        cmd = tpl.getCmd(cmdid)
+        tpl = self.get_tpl()
+        cmdid = tpl.set("AUXILIARY.DOME.TARGETPOS", 4, wait=False)
+        cmd = tpl.get_cmd(cmdid)
 
         time_start = time.time()
 
         while not cmd.complete:
-
-            if self._abort.isSet():
+            if self._abort.is_set():
                 return DomeStatus.ABORTED
-            elif time.time() > time_start + self._maxSlewTime:
-                return DomeStatus.TIMEOUT
+            elif time.time() > time_start + self._max_slew_time:
+                return DomeStatus.ABORTED
 
-            cmd = tpl.getCmd(cmdid)
+            cmd = tpl.get_cmd(cmdid)
 
-        realpos = tpl.getobject('AUXILIARY.DOME.REALPOS')
+        realpos = tpl.getobject("AUXILIARY.DOME.REALPOS")
 
         if realpos == 1:
             return DomeStatus.OK
         else:
             return DomeStatus.ABORTED
 
-            # return DomeStatus.OK
-
     @lock
-    def closeSlit(self):
-        if not self.isSlitOpen():
-            self.log.info('Slit already closed')
+    def close_slit(self):
+        if not self.is_slit_open():
+            self.log.info("Slit already closed")
             return 0
-        elif self.isFlapOpen():
+        elif self.is_flap_open():
             self.log.warning("Flap is open. Closing everything...")
 
         self.log.info("Closing slit")
 
-        tpl = self.getTPL()
+        tpl = self.get_tpl()
 
-        realpos = tpl.getobject('AUXILIARY.DOME.REALPOS')
+        realpos = tpl.getobject("AUXILIARY.DOME.REALPOS")
 
-        cmdid = tpl.set('AUXILIARY.DOME.TARGETPOS', 0, wait=False)
+        cmdid = tpl.set("AUXILIARY.DOME.TARGETPOS", 0, wait=False)
 
         time_start = time.time()
 
-        cmd = tpl.getCmd(cmdid)
+        cmd = tpl.get_cmd(cmdid)
 
         while not cmd.complete:
-
-            # for line in tpl.commands_sent[cmdid].received:
-            #     self.log.debug(line)
-
             if realpos == 0:
                 return DomeStatus.OK
-            elif self._abort.isSet():
+            elif self._abort.is_set():
                 return DomeStatus.ABORTED
-            elif time.time() > time_start + self._maxSlewTime:
-                return DomeStatus.TIMEOUT
+            elif time.time() > time_start + self._max_slew_time:
+                return DomeStatus.ABORTED
 
-            cmd = tpl.getCmd(cmdid)
+            cmd = tpl.get_cmd(cmdid)
 
-        realpos = tpl.getobject('AUXILIARY.DOME.REALPOS')
+        realpos = tpl.getobject("AUXILIARY.DOME.REALPOS")
 
         while realpos != 0:
-
-            if self._abort.isSet():
+            if self._abort.is_set():
                 return DomeStatus.ABORTED
-            elif time.time() > time_start + self._maxSlewTime:
-                return DomeStatus.TIMEOUT
+            elif time.time() > time_start + self._max_slew_time:
+                return DomeStatus.ABORTED
 
-            realpos = tpl.getobject('AUXILIARY.DOME.REALPOS')
+            realpos = tpl.getobject("AUXILIARY.DOME.REALPOS")
 
         return DomeStatus.OK
 
     @lock
-    def closeFlap(self):
-
-        # Todo: Implement Close Flap. Still needs to find a way to close the flap.
-        if not self.isFlapOpen():
-            self.log.info('Flap already closed')
+    def close_flap(self):
+        # Todo: Implement Close Flap. Still needs to find a way to close the
+        # flap.
+        if not self.is_flap_open():
+            self.log.info("Flap already closed")
             return 0
 
-        tpl = self.getTPL()
-        cmdid = tpl.set('AUXILIARY.DOME.TARGETPOS', 2, wait=False)
+        tpl = self.get_tpl()
+        cmdid = tpl.set("AUXILIARY.DOME.TARGETPOS", 2, wait=False)
 
         time_start = time.time()
 
-        cmd = tpl.getCmd(cmdid)
+        cmd = tpl.get_cmd(cmdid)
 
         self._abort.clear()
 
         while not cmd.complete:
-
-            if self._abort.isSet():
+            if self._abort.is_set():
                 return DomeStatus.ABORTED
-            elif time.time() > time_start + self._maxSlewTime:
-                return DomeStatus.TIMEOUT
-
-            cmd = tpl.getCmd(cmdid)
-
-        while self.isFlapOpen():
-
-            if self._abort.isSet():
+            elif time.time() > time_start + self._max_slew_time:
                 return DomeStatus.ABORTED
-            elif time.time() > time_start + self._maxSlewTime:
-                return DomeStatus.TIMEOUT
+
+            cmd = tpl.get_cmd(cmdid)
+
+        while self.is_flap_open():
+            if self._abort.is_set():
+                return DomeStatus.ABORTED
+            elif time.time() > time_start + self._max_slew_time:
+                return DomeStatus.ABORTED
 
         return DomeStatus.OK
 
-    def slitMoving(self):
-        # Todo: Find command to check if slit is movng
+    def slit_moving(self):
+        # Todo: Find command to check if slit is moving
         return False
 
-    def isSlitOpen(self):
-        tpl = self.getTPL()
-        openmask = tpl.getobject('AUXILIARY.DOME.OPEN_MASK')
+    def is_slit_open(self) -> bool:
+        tpl = self.get_tpl()
+        openmask = tpl.getobject("AUXILIARY.DOME.OPEN_MASK")
         return (openmask & (1 << 1)) != 0
 
-    def isFlapOpen(self):
-        tpl = self.getTPL()
-        openmask = tpl.getobject('AUXILIARY.DOME.OPEN_MASK')
+    def is_flap_open(self) -> bool:
+        tpl = self.get_tpl()
+        openmask = tpl.getobject("AUXILIARY.DOME.OPEN_MASK")
         return (openmask & (1 << 2)) != 0
 
-    # utilitaries
-    def getTPL(self):
+    # utilities
+    def get_tpl(self):
         try:
-            p = self.getManager().getProxy(self['tpl'], lazy=True)
+            p = self.get_proxy(self["tpl"])
             if not p.ping():
                 return False
             else:
@@ -469,18 +391,17 @@ class AstelcoDome(DomeBase):
         except ObjectNotFoundException:
             return False
 
-    def getMetadata(self, request):
+    def get_metadata(self, request):
         # Check first if there is metadata from an metadata override method.
-        md = self.getMetadataOverride(request)
+        md = self.get_metadata_override(request)
         if md is not None:
             return md
         # If not, just go on with the instrument's default metadata.
 
-        baseHDR = super(DomeBase, self).getMetadata(request)
-        newHDR = [("DOME_AZ", self.getAz().toDMS().__str__(), "Dome Azimuth"),
-                  ("D_OFFSET", self.getAzOffset().toDMS().__str__(), "Dome Azimuth offset")]
-
-        for new in newHDR:
-            baseHDR.append(new)
-
-        return baseHDR
+        return [
+            ("DOME_MDL", str(self["model"]), "Dome Model"),
+            ("DOME_TYP", str(self["style"]), "Dome Type"),
+            ("DOME_TRK", str(self["mode"]), "Dome Tracking/Standing"),
+            ("DOME_AZ", self.get_az(), "Dome Azimuth"),
+            ("D_OFFSET", self.get_az_offset(), "Dome Azimuth offset"),
+        ]
