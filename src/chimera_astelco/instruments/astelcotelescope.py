@@ -132,7 +132,7 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
                         )
                         cmd = tpl.get_cmd(cmdid)
                         start = time.time()
-                        while not cmd.complete:
+                        while not cmd["complete"]:
                             self.log.debug("Waiting for pointing model calculation...")
                             time.sleep(0.1)
                             if time.time() - start > self["max_slew_time"]:
@@ -142,7 +142,7 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
                                 )
                                 break
                             cmd = tpl.get_cmd(cmdid)
-                        if cmd.complete:
+                        if cmd["complete"]:
                             modelinfo = tpl.getobject("POINTING.MODEL.CALCULATE")
                             self.log.info(f"Pointing model quality: {modelinfo}")
             ptm_type = tpl.getobject("POINTING.MODEL.TYPE")
@@ -207,8 +207,12 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
                 f"Error while opening {self['device']}. Error message:\n{e}"
             )
 
-    @lock
-    def control(self):
+    def _control(self):
+        # hold the instance lock, as the old @lock control() did
+        with self:
+            return self._check_status()
+
+    def _check_status(self):
         """
         Check for telescope status and try to acknowledge any event. This also
         keeps the connection alive.
@@ -286,10 +290,10 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
         self.set_slew_rate(self["slew_rate"])
 
         try:
-            site = self.get_proxy("/Site/0")
+            site = self.get_site()
 
-            self.set_lat(site["latitude"])
-            self.set_long(site["longitude"])
+            self.set_lat(site.latitude_in_degs())
+            self.set_long(site.longitude_in_degs())
             self.set_local_time(dt.datetime.now().time())
             self.set_utc_offset(site.utc_offset())
             self.set_date(dt.date.today())
@@ -363,8 +367,12 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
         return status
 
     def abort_slew(self):
-        self.stop_move_all()
+        # not @lock: the slew being aborted holds the lock until it sees _abort
+        self._abort.set()
+        self._stop_slew()
 
+    def _stop_slew(self):
+        self.get_tpl().set("TELESCOPE.STOP", 1, wait=True)
         time.sleep(self["stabilization_time"])
 
     def is_slewing(self):
@@ -595,7 +603,7 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
                     "completion."
                 )
                 cmd = tpl.get_cmd(cmdid)
-                if cmd.complete:
+                if cmd["complete"]:
                     self.log_status()
                     errmsg = (
                         "Something wrong happened while trying to unpark the "
@@ -787,7 +795,7 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
         tpl = self.get_tpl()
         cmdid = tpl.set("POINTING.MODEL.ADD", f'"{name}"', wait=True)
         cmd = tpl.get_cmd(cmdid)
-        return cmd.ok
+        return cmd["ok"]
 
     def get_ps_orientation(self):
         """
@@ -846,7 +854,7 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
         if ret == "AZ-ZD":
             return AlignMode.ALT_AZ
         elif ret == "HA-DEC":
-            return AlignMode.LAND
+            return AlignMode.POLAR
         else:
             return None
 
@@ -880,7 +888,7 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
                 slew_time=slew_time if slew_time is not None else -1,
             )
         else:
-            return TelescopeStatus.ERROR
+            return status
 
     def _slew_to_alt_az(self):
         self._stop_tracking()
@@ -940,7 +948,7 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
 
         cmd = tpl.get_cmd(cmdid)
 
-        while not cmd.complete:
+        while not cmd["complete"]:
             if not self.check_limits():
                 return TelescopeStatus.ABORTED
 
@@ -984,9 +992,11 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
             cmd = tpl.get_cmd(cmdid)
 
         # Checks that command completed successfully
-        if cmd.status != "COMPLETE":
-            self.log.error(f"Command completed with status {cmd.status}")
-            raise CantPointScopeException(f"Command completed with status {cmd.status}")
+        if cmd["status"] != "COMPLETE":
+            self.log.error(f"Command completed with status {cmd['status']}")
+            raise CantPointScopeException(
+                f"Command completed with status {cmd['status']}"
+            )
 
         self.log.debug("Wait slew to complete...")
 
@@ -1030,7 +1040,7 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
                     f"Distance: {angsep.arcsec}"
                 )
                 if angsep.arcsec < 60.0:
-                    self.abort_slew()
+                    self._stop_slew()
 
                 slew_time += slew_time
 
@@ -1073,7 +1083,7 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
 
         self.log.debug("Wait for telescope to stabilize...")
 
-        while not cmd.complete:
+        while not cmd["complete"]:
             if not self.check_limits():
                 return TelescopeStatus.ABORTED
 
@@ -1084,7 +1094,7 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
 
             # check timeout
             if time.time() >= (start_time + self["max_slew_time"]):
-                self.abort_slew()
+                self._stop_slew()
                 self._slewing = False
                 self.log.error("Slew aborted. Max slew time reached.")
                 raise AstelcoException("Slew aborted. Max slew time reached.")
@@ -1478,7 +1488,7 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
 
     def get_commands_sent(self):
         tpl = self.get_tpl()
-        return tpl.commands_sent
+        return tpl.get_commands()
 
     def get_sensors(self):
         return self.sensors

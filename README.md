@@ -62,6 +62,15 @@ instruments:
       tpl: /TPL/TPLConn02 # uses a different TPL
 ```
 
+Notes:
+
+- The telescope honours core's `pier_flip_ha` and reads the site from the
+  manager's `Site`.
+- In Track mode (TSI `POINTING.SETUP.DOME.SYNCMODE` not 0) AsTelOS moves the
+  dome itself; the driver's control loop does not queue dome slews.
+- `TPL.get_cmd(cmdid)` returns a plain dict (`complete`, `ok`, `status`,
+  `data`, ...), so it works over the bus.
+
 
 
 

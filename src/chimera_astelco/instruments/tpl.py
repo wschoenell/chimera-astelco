@@ -7,6 +7,7 @@
 import logging
 import os
 import re
+import threading
 import time
 from collections import defaultdict
 
@@ -68,6 +69,20 @@ class Command:
     def __str__(self):
         return f"{self.id} {self.cmd} {self.object}\r\n"
 
+    def as_dict(self):
+        # what crosses the bus: a Command does not serialize
+        return {
+            "id": self.id,
+            "cmd": self.cmd,
+            "object": self.object,
+            "status": self.status,
+            "allstatus": list(self.allstatus),
+            "ok": self.ok,
+            "complete": self.complete,
+            "data": list(self.data),
+            "events": list(self.events),
+        }
+
 
 class TPL(ChimeraObject):
     __config__ = {
@@ -94,6 +109,8 @@ class TPL(ChimeraObject):
 
         # Store received objects
         self.commands_sent = {}
+        # sendcomm() inserts from bus handler threads while control() iterates
+        self._commands_lock = threading.Lock()
 
         self._expect = [
             r"(?P<CMDID>\d+) DATA INLINE (?P<OBJECT>\S+)=(?P<VALUE>.+)",
@@ -145,10 +162,11 @@ class TPL(ChimeraObject):
     @lock
     def control(self):
         # check if there is any incomplete command
-        incomplete = any(not cmd.complete for cmd in self.commands_sent.values())
+        commands = self._commands()
+        incomplete = any(not cmd.complete for cmd in commands)
         if incomplete:
             self._debuglog.debug("[control] TPL has incomplete commands")
-            for cmd in self.commands_sent.values():
+            for cmd in commands:
                 if not cmd.complete:
                     self._debuglog.debug(f"[control] Command {cmd.id} not complete")
         else:
@@ -165,7 +183,7 @@ class TPL(ChimeraObject):
             self._debuglog.exception(e)
 
             self.connect()
-            for cmd in self.commands_sent.values():
+            for cmd in commands:
                 if not cmd.complete:
                     self._debuglog.warning(f"Resending: {cmd}")
                     self.send(cmd)
@@ -212,16 +230,17 @@ class TPL(ChimeraObject):
                 self.log.exception(e)
 
         # Check size of commands and clear history
-        while len(self.commands_sent) > int(self["history"]):
-            self.last_cmd_deleted += 1
-            self._debuglog.debug(
-                "[control] Cleaning command history. Deleting cmd with id: "
-                f"{self.last_cmd_deleted}"
-            )
-            self.commands_sent.pop(self.last_cmd_deleted)
+        with self._commands_lock:
+            while len(self.commands_sent) > int(self["history"]):
+                self.last_cmd_deleted += 1
+                self._debuglog.debug(
+                    "[control] Cleaning command history. Deleting cmd with id: "
+                    f"{self.last_cmd_deleted}"
+                )
+                self.commands_sent.pop(self.last_cmd_deleted)
 
         # Check for timed-out commands
-        for cmd in self.commands_sent.values():
+        for cmd in self._commands():
             if time.time() > cmd.send_time + self["cmd_timeout"]:
                 self._debuglog.warning(
                     f"Command {cmd.id} timed out! Marking as complete with status "
@@ -254,6 +273,10 @@ class TPL(ChimeraObject):
                     break
 
         return ret
+
+    def _commands(self):
+        with self._commands_lock:
+            return list(self.commands_sent.values())
 
     @lock
     def open(self):
@@ -290,7 +313,7 @@ class TPL(ChimeraObject):
             ],
             timeout=self["timeout"],
         )
-        if not s:
+        if s[1] is None:
             self.sock.close()
             raise TPLException(
                 "Error connecting to {}:{}. Got no answer.".format(
@@ -335,11 +358,14 @@ class TPL(ChimeraObject):
         return ocmid
 
     def get_cmd(self, cmdid):
-        if cmdid in self.commands_sent:
-            return self.commands_sent[cmdid]
-        else:
+        cmd = self.commands_sent.get(cmdid)
+        if cmd is None:
             self.log.warning(f"cmdid {cmdid} does not exists.")
             return None
+        return cmd.as_dict()
+
+    def get_commands(self):
+        return [cmd.as_dict() for cmd in self._commands()]
 
     def sendcomm(self, comm, obj):
         cmd = Command()
@@ -349,7 +375,8 @@ class TPL(ChimeraObject):
         cmd.data = []
         cmd.allstatus = []
 
-        self.commands_sent[cmd.id] = cmd
+        with self._commands_lock:
+            self.commands_sent[cmd.id] = cmd
         status = self.send(cmd)
 
         if status != SEND.OK:

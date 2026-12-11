@@ -76,6 +76,10 @@ class AstelcoDome(DomeBase):
 
         return True
 
+    def control(self):
+        # AsTelOS slaves the dome in Track mode, where slew_to_az refuses
+        return True
+
     @lock
     def slew_to_az(self, az: float) -> None:
         # Astelco Dome will only enable slew if it is not tracking
@@ -104,7 +108,7 @@ class AstelcoDome(DomeBase):
             desired_position = Position.from_alt_az(reference_alt, az)
             # Wait for command to be completed
             cmd = tpl.get_cmd(cmdid)
-            while not cmd.complete:
+            while not cmd["complete"]:
                 if time.time() > (start_time + self._max_slew_time):
                     self.log.warning("Dome synchronization timed-out...")
                     self.slew_complete(self.get_az(), DomeStatus.ABORTED)
@@ -247,7 +251,7 @@ class AstelcoDome(DomeBase):
         time_start = time.time()
 
         cmd = tpl.get_cmd(cmdid)
-        while not cmd.complete:
+        while not cmd["complete"]:
             if self._abort.is_set():
                 return DomeStatus.ABORTED
             elif time.time() > time_start + self._max_slew_time:
@@ -276,7 +280,7 @@ class AstelcoDome(DomeBase):
 
         time_start = time.time()
 
-        while not cmd.complete:
+        while not cmd["complete"]:
             if self._abort.is_set():
                 return DomeStatus.ABORTED
             elif time.time() > time_start + self._max_slew_time:
@@ -311,7 +315,7 @@ class AstelcoDome(DomeBase):
 
         cmd = tpl.get_cmd(cmdid)
 
-        while not cmd.complete:
+        while not cmd["complete"]:
             if realpos == 0:
                 return DomeStatus.OK
             elif self._abort.is_set():
@@ -350,7 +354,7 @@ class AstelcoDome(DomeBase):
 
         self._abort.clear()
 
-        while not cmd.complete:
+        while not cmd["complete"]:
             if self._abort.is_set():
                 return DomeStatus.ABORTED
             elif time.time() > time_start + self._max_slew_time:

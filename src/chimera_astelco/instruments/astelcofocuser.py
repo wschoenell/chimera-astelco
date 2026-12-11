@@ -257,6 +257,8 @@ class AstelcoFocuser(FocuserBase):
         if self["hexapod"]:
             for feature in ControllableAxis:
                 axis = ControllableAxis[feature]
+                if axis == FocuserAxis.Z:
+                    continue  # ZHEX/DZHEX are written above
                 hdr.extend(
                     [
                         (
@@ -329,7 +331,7 @@ class AstelcoFocuser(FocuserBase):
         self._abort.clear()
         cmd = tpl.get_cmd(cmdid)
         while moving:
-            if cmd.complete:
+            if cmd["complete"]:
                 moving = False
                 break
             mstate = tpl.getobject(f"POSITION.INSTRUMENTAL.FOCUS[{index}].MOTION_STATE")
