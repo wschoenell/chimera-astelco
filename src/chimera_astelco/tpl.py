@@ -401,7 +401,13 @@ class TPLClient:
                     return
         except (OSError, ValueError) as e:
             reason = f"connection lost: {e}"
-        self._drop(generation, reason)
+        except Exception as e:
+            # a dead reader with the socket kept would never reconnect
+            self.log.exception(f"{self}: reader failed")
+            reason = f"reader failed: {e!r}"
+        finally:
+            # a no-op when this connection was already replaced or closed
+            self._drop(generation, reason)
 
     def _drop(self, generation, reason, quiet=False):
         with self._lock:

@@ -185,6 +185,33 @@ def test_a_drop_fails_the_commands_in_flight(
     assert "none is sent again" in chimera_log.text
 
 
+def test_a_reader_failure_drops_the_session(
+    client, tsi, credentials, chimera_log, monkeypatch
+):
+    user, _ = credentials
+    dispatch = client._dispatch
+    failed = []
+
+    def fail_once(line):
+        if not failed:
+            failed.append(line)
+            raise RuntimeError("a bug while reading a reply")
+        dispatch(line)
+
+    monkeypatch.setattr(client, "_dispatch", fail_once)
+    tsi.hold.add("POINTING.TRACK")
+    t0 = time.monotonic()
+    cmd = client.set("POINTING.TRACK", 2, wait=False, timeout=5)
+    assert cmd.done(2)
+    assert time.monotonic() - t0 < 1.0
+    assert isinstance(cmd.error, TPLConnectionError)
+
+    # the next call logs in again
+    assert client.get("SERVER.UPTIME") == 1234
+    assert tsi.logins == [user, user]
+    assert "a bug while reading a reply" in chimera_log.text
+
+
 def test_tsi_down_fails_fast_then_recovers(client, tsi, waiter):
     tsi.reject = True
     tsi.drop()
