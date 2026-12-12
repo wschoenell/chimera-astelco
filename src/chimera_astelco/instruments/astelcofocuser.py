@@ -5,9 +5,7 @@
 """ASTELCO focuser/hexapod driver (TSI/TPL2 protocol)."""
 
 import threading
-import time
 
-from chimera.core.exceptions import ObjectNotFoundException
 from chimera.core.lock import lock
 from chimera.instruments.focuser import FocuserBase
 from chimera.interfaces.focuser import (
@@ -18,6 +16,7 @@ from chimera.interfaces.focuser import (
 )
 
 from chimera_astelco.instruments.astelcoexceptions import AstelcoHexapodException
+from chimera_astelco.tpl import POLL, TPL_CONFIG, TPLTimeout, open_session
 
 # TSI FOCUS[] axis index for every focuser axis
 AXIS_INDEX = {
@@ -57,7 +56,7 @@ class AstelcoFocuser(FocuserBase):
     """
 
     __config__ = {
-        "tpl": "/TPL/0",
+        **TPL_CONFIG,
         "updatetime": 1.0,  # in seconds
         "model": "AstelcoFocuser",
         "hexapod": True,
@@ -101,8 +100,27 @@ class AstelcoFocuser(FocuserBase):
         self._error_no = 0
         self._error_string = ""
 
+        self._tpl = None
+
     def __start__(self):
-        tpl = self.get_tpl()
+        self._tpl = open_session(self)
+        try:
+            self._read_axes()
+        except Exception:
+            self._tpl.close()
+            raise
+
+        self.set_hz(1.0 / self["updatetime"])
+
+        return True
+
+    def __stop__(self):
+        if self._tpl is not None:
+            self._tpl.close()
+        return True
+
+    def _read_axes(self):
+        tpl = self._tpl
         # range and step setting
         if self["hexapod"]:
             for feature in ControllableAxis:
@@ -113,20 +131,17 @@ class AstelcoFocuser(FocuserBase):
                 self._range[axis] = [None, None]
                 self._step[axis] = float(self[AXIS_STEP[axis]])
 
-            for ax in FocuserAxis:
-                index = AXIS_INDEX[ax]
-                min_ = tpl.getobject(
-                    f"POSITION.INSTRUMENTAL.FOCUS[{index}].REALPOS!MIN"
-                )
-                max_ = tpl.getobject(
-                    f"POSITION.INSTRUMENTAL.FOCUS[{index}].REALPOS!MAX"
-                )
-                self._position[ax] = tpl.getobject(
-                    f"POSITION.INSTRUMENTAL.FOCUS[{index}].REALPOS"
-                )
-                self._offset[ax] = tpl.getobject(
-                    f"POSITION.INSTRUMENTAL.FOCUS[{index}].OFFSET"
-                )
+            # every axis in one round trip
+            fields = [
+                f"POSITION.INSTRUMENTAL.FOCUS[{AXIS_INDEX[ax]}].{field}"
+                for ax in FocuserAxis
+                for field in ("REALPOS!MIN", "REALPOS!MAX", "REALPOS", "OFFSET")
+            ]
+            values = tpl.get(*fields)
+            for n, ax in enumerate(FocuserAxis):
+                min_, max_, self._position[ax], self._offset[ax] = values[
+                    4 * n : 4 * n + 4
+                ]
 
                 try:
                     min_ = float(min_)
@@ -141,18 +156,15 @@ class AstelcoFocuser(FocuserBase):
 
                 self._range[ax] = (min_, max_)
         else:
-            min_ = tpl.getobject("POSITION.INSTRUMENTAL.FOCUS.REALPOS!MIN")
-            max_ = tpl.getobject("POSITION.INSTRUMENTAL.FOCUS.REALPOS!MAX")
+            min_, max_, position = tpl.get(
+                "POSITION.INSTRUMENTAL.FOCUS.REALPOS!MIN",
+                "POSITION.INSTRUMENTAL.FOCUS.REALPOS!MAX",
+                "POSITION.INSTRUMENTAL.FOCUS.REALPOS",
+            )
 
             self._range[FocuserAxis.Z] = (min_, max_)
             self._step[FocuserAxis.Z] = float(self[AXIS_STEP[FocuserAxis.Z]])
-            self._position[FocuserAxis.Z] = tpl.getobject(
-                "POSITION.INSTRUMENTAL.FOCUS.REALPOS"
-            )
-
-        self.set_hz(1.0 / self["updatetime"])
-
-        return True
+            self._position[FocuserAxis.Z] = position
 
     @lock
     def control(self):
@@ -283,15 +295,15 @@ class AstelcoFocuser(FocuserBase):
 
     @lock
     def update_position(self):
-        tpl = self.get_tpl()
-        for ax in FocuserAxis:
-            index = AXIS_INDEX[ax]
-            self._position[ax] = tpl.getobject(
-                f"POSITION.INSTRUMENTAL.FOCUS[{index}].REALPOS"
-            )
-            self._offset[ax] = tpl.getobject(
-                f"POSITION.INSTRUMENTAL.FOCUS[{index}].OFFSET"
-            )
+        fields = [
+            f"POSITION.INSTRUMENTAL.FOCUS[{AXIS_INDEX[ax]}].{field}"
+            for ax in FocuserAxis
+            for field in ("REALPOS", "OFFSET")
+        ]
+        # every axis in one round trip
+        values = self._tpl.get(*fields)
+        for n, ax in enumerate(FocuserAxis):
+            self._position[ax], self._offset[ax] = values[2 * n : 2 * n + 2]
 
     @lock
     def update_temperature(self):
@@ -301,23 +313,15 @@ class AstelcoFocuser(FocuserBase):
     def _set_position(self, n, axis=FocuserAxis.Z):
         self.log.info(f"Changing focuser offset to {n}")
 
-        cmdid = None
-        tpl = self.get_tpl()
+        tpl = self._tpl
         index = AXIS_INDEX[axis]
 
-        start = time.time()
+        # TSI completes an offset SET when the hexapod stops
         if self["hexapod"]:
-            cmdid = tpl.set(f"POSITION.INSTRUMENTAL.FOCUS[{index}].OFFSET", n)
+            name = f"POSITION.INSTRUMENTAL.FOCUS[{index}].OFFSET"
         else:
-            cmdid = tpl.set("POSITION.INSTRUMENTAL.FOCUS.OFFSET", n)
-
-        if not cmdid:
-            msg = (
-                f"Could not change focus offset to "
-                f"{n * self._step[axis]:f} {self[AXIS_UNIT[axis]]}"
-            )
-            self.log.error(msg)
-            raise InvalidFocusPositionException(msg)
+            name = "POSITION.INSTRUMENTAL.FOCUS.OFFSET"
+        cmd = tpl.set(name, n, wait=False, timeout=self["move_timeout"])
 
         motion_bitcode = [0, 1, 2, 3, 4]
         motion_messages = [
@@ -327,31 +331,24 @@ class AstelcoFocuser(FocuserBase):
             "Axis reached desired position",
             "Axis moving too fast",
         ]
-        moving = True
         self._abort.clear()
-        cmd = tpl.get_cmd(cmdid)
-        while moving:
-            if cmd["complete"]:
-                moving = False
-                break
-            mstate = tpl.getobject(f"POSITION.INSTRUMENTAL.FOCUS[{index}].MOTION_STATE")
-            moving = mstate != 0
+        while not cmd.done(POLL):
+            mstate = tpl.get(f"POSITION.INSTRUMENTAL.FOCUS[{index}].MOTION_STATE")
             msg = ""
             for ib, bit in enumerate(motion_bitcode):
-                if (mstate & (1 << bit)) != 0:
+                if ((mstate or 0) & (1 << bit)) != 0:
                     msg += motion_messages[ib] + "|"
             if len(msg) > 0:
                 self.log.info(msg)
-            if time.time() > start + self["move_timeout"]:
-                raise AstelcoHexapodException("Operation timed out.")
             if self._abort.is_set():
                 self.log.info("Operation aborted")
                 # Todo: abort operation
                 break
-            cmd = tpl.get_cmd(cmdid)
+        if isinstance(cmd.error, TPLTimeout):
+            raise AstelcoHexapodException("Operation timed out.")
 
         # check limit state
-        limit_state = tpl.getobject(f"POSITION.INSTRUMENTAL.FOCUS[{index}].LIMIT_STATE")
+        limit_state = tpl.get(f"POSITION.INSTRUMENTAL.FOCUS[{index}].LIMIT_STATE")
         limit_bitcode = [0, 1, 7, 8, 9, 15]
         limit_messages = [
             "MINIMUM HARDWARE LIMIT",
@@ -364,7 +361,7 @@ class AstelcoFocuser(FocuserBase):
         ok = True
         msg = ""
         for ib, bit in enumerate(limit_bitcode):
-            if (limit_state & (1 << bit)) != 0:
+            if ((limit_state or 0) & (1 << bit)) != 0:
                 ok = False
                 msg += limit_messages[ib] + "|"
 
@@ -372,6 +369,11 @@ class AstelcoFocuser(FocuserBase):
             msg = f"LIMIT STATE [{limit_state}] REACHED on {axis}-axis: {msg}"
             self.log.error(msg)
             raise InvalidFocusPositionException(msg)
+
+        if cmd.error is not None:
+            msg = f"Could not change focus offset to {n:f} {self[AXIS_UNIT[axis]]}"
+            self.log.error(f"{msg}: {cmd.error}")
+            raise InvalidFocusPositionException(f"{msg}: {cmd.error}")
 
         self.update_position()
 
@@ -383,13 +385,3 @@ class AstelcoFocuser(FocuserBase):
             self.log.warning("Minimum and maximum positions not defined...")
             return True
         return min_pos <= n <= max_pos
-
-    def get_tpl(self):
-        try:
-            p = self.get_proxy(self["tpl"])
-            if not p.ping():
-                return False
-            else:
-                return p
-        except ObjectNotFoundException:
-            return False

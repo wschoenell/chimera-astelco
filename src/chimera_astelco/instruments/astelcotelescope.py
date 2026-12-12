@@ -31,6 +31,14 @@ from chimera_astelco.instruments.astelcoexceptions import (
     AstelcoException,
     AstelcoTelescopeException,
 )
+from chimera_astelco.tpl import (
+    POLL,
+    TPL_CONFIG,
+    TPLCommandError,
+    TPLException,
+    TPLTimeout,
+    open_session,
+)
 
 
 class Direction(Enum):
@@ -62,8 +70,8 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
         "pointing_model_type": None,
         "pointing_setup_orientation": None,
         "pointing_setup_optimization": None,
-        "tpl": "/TPL/0",
-    }  # TODO: FIX tpl so I can get COUNT on an axis.
+        **TPL_CONFIG,
+    }
 
     def __init__(self):
         TelescopeBase.__init__(self)
@@ -90,13 +98,25 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
 
         self.sensors = []
 
+        self._tpl = None
+
     # -- ILifeCycle implementation --
 
     def __start__(self):
         self.set_hz(1.0 / self["maxidletime"])
 
-        self.open()
+        self._tpl = open_session(self)
+        try:
+            self.open()
+        except Exception:
+            self._tpl.close()
+            raise
 
+        return True
+
+    def __stop__(self):
+        if self._tpl is not None:
+            self._tpl.close()
         return True
 
     @lock
@@ -112,46 +132,51 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
 
             # Update sensors and position
             self.update_sensors()
-            tpl = self.get_tpl()
+            tpl = self._tpl
             # set brightness to zero
-            tpl.set("AUXILIARY.PADDLE.BRIGHTNESS", 0.0)
+            self._set_quietly("AUXILIARY.PADDLE.BRIGHTNESS", 0.0)
 
             # Loading pointing model
             if self["pointing_model"] is not None:
-                pt_model = tpl.getobject("POINTING.MODEL.FILE")
+                pt_model = tpl.get("POINTING.MODEL.FILE")
                 if pt_model != self["pointing_model"]:
-                    tpl.set("POINTING.MODEL.FILE", self["pointing_model"])
+                    self._set_quietly("POINTING.MODEL.FILE", self["pointing_model"])
                 if self["pointing_model_type"] is not None:
-                    pt_model_type = tpl.getobject("POINTING.MODEL.TYPE")
+                    pt_model_type = tpl.get("POINTING.MODEL.TYPE")
                     if pt_model_type != self["pointing_model_type"]:
-                        tpl.set("POINTING.MODEL.TYPE", int(self["pointing_model_type"]))
-                        cmdid = tpl.set("POINTING.MODEL.CALCULATE", 1, wait=False)
-                        ptt = tpl.getobject("POINTING.MODEL.TYPE")
+                        self._set_quietly(
+                            "POINTING.MODEL.TYPE", int(self["pointing_model_type"])
+                        )
+                        cmd = tpl.set(
+                            "POINTING.MODEL.CALCULATE",
+                            1,
+                            wait=False,
+                            timeout=self["max_slew_time"],
+                        )
+                        ptt = tpl.get("POINTING.MODEL.TYPE")
                         self.log.debug(
                             f"MODEL TYPE: {ptt}/{self['pointing_model_type']}"
                         )
-                        cmd = tpl.get_cmd(cmdid)
-                        start = time.time()
-                        while not cmd["complete"]:
-                            self.log.debug("Waiting for pointing model calculation...")
-                            time.sleep(0.1)
-                            if time.time() - start > self["max_slew_time"]:
-                                self.log.warning(
-                                    "Pointing model calculation taking too long..."
-                                    " Will not wait..."
-                                )
-                                break
-                            cmd = tpl.get_cmd(cmdid)
-                        if cmd["complete"]:
-                            modelinfo = tpl.getobject("POINTING.MODEL.CALCULATE")
+                        self.log.debug("Waiting for pointing model calculation...")
+                        if not cmd.done(self["max_slew_time"]) or isinstance(
+                            cmd.error, TPLTimeout
+                        ):
+                            self.log.warning(
+                                "Pointing model calculation taking too long..."
+                                " Will not wait..."
+                            )
+                        else:
+                            modelinfo = tpl.get("POINTING.MODEL.CALCULATE")
                             self.log.info(f"Pointing model quality: {modelinfo}")
-            ptm_type = tpl.getobject("POINTING.MODEL.TYPE")
-            pt_model = tpl.getobject("POINTING.MODEL.FILE")
-            modelinfo = tpl.getobject("POINTING.MODEL.CALCULATE")
+            ptm_type, pt_model, modelinfo = tpl.get(
+                "POINTING.MODEL.TYPE",
+                "POINTING.MODEL.FILE",
+                "POINTING.MODEL.CALCULATE",
+            )
             mtype = (
                 "NONE"
                 if ptm_type == -1
-                else tpl.getobject(f"POINTING.MODEL.DATA[{ptm_type}].NAME")
+                else tpl.get(f"POINTING.MODEL.DATA[{ptm_type}].NAME")
             )
             self.log.debug(
                 "Pointing model info:\n"
@@ -164,21 +189,19 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
                     "Setting pointing orientation to: "
                     f"{self['pointing_setup_orientation']}"
                 )
-                try:
-                    tpl.set(
-                        "POINTING.SETUP.ORIENTATION",
-                        int(self["pointing_setup_orientation"]),
-                    )
-                except Exception:
-                    self.log.warning("Could not set orientation.")
+                self._set_quietly(
+                    "POINTING.SETUP.ORIENTATION",
+                    int(self["pointing_setup_orientation"]),
+                )
             if self["pointing_setup_optimization"] is not None:
-                tpl.set(
+                self._set_quietly(
                     "POINTING.SETUP.OPTIMIZATION",
                     self["pointing_setup_optimization"],
                 )
 
-            orient = tpl.getobject("POINTING.SETUP.ORIENTATION")
-            optim = tpl.getobject("POINTING.SETUP.OPTIMIZATION")
+            orient, optim = tpl.get(
+                "POINTING.SETUP.ORIENTATION", "POINTING.SETUP.OPTIMIZATION"
+            )
 
             orient = (
                 "NORMAL" if orient == 0 else "REVERSE" if orient == 1 else "AUTOMATIC"
@@ -372,13 +395,11 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
         self._stop_slew()
 
     def _stop_slew(self):
-        self.get_tpl().set("TELESCOPE.STOP", 1, wait=True)
+        self._set_quietly("TELESCOPE.STOP", 1)
         time.sleep(self["stabilization_time"])
 
     def is_slewing(self):
-        tpl = self.get_tpl()
-        mstate = tpl.getobject("TELESCOPE.MOTION_STATE")
-        ptrack = tpl.getobject("POINTING.TRACK")
+        mstate, ptrack = self._tpl.get("TELESCOPE.MOTION_STATE", "POINTING.TRACK")
 
         return (int(mstate) != 0) and (int(ptrack) != 1)
 
@@ -399,22 +420,22 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
         return self._move(Direction.S, offset, rate)
 
     def get_ra(self) -> float:
-        tpl = self.get_tpl()
-        ret = tpl.getobject("POSITION.EQUATORIAL.RA_J2000")
+        tpl = self._tpl
+        ret = tpl.get("POSITION.EQUATORIAL.RA_J2000")
         if ret:
             self._ra = float(ret)
         return self._ra
 
     def get_dec(self) -> float:
-        tpl = self.get_tpl()
-        ret = tpl.getobject("POSITION.EQUATORIAL.DEC_J2000")
+        tpl = self._tpl
+        ret = tpl.get("POSITION.EQUATORIAL.DEC_J2000")
         if ret:
             self._dec = float(ret)
         return self._dec
 
     def get_az(self) -> float:
-        tpl = self.get_tpl()
-        ret = tpl.getobject("POSITION.HORIZONTAL.AZ")
+        tpl = self._tpl
+        ret = tpl.get("POSITION.HORIZONTAL.AZ")
         if ret:
             self._az = float(ret)
         az = self._az
@@ -428,8 +449,8 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
         return az
 
     def get_alt(self) -> float:
-        tpl = self.get_tpl()
-        ret = tpl.getobject("POSITION.HORIZONTAL.ALT")
+        tpl = self._tpl
+        ret = tpl.get("POSITION.HORIZONTAL.ALT")
         if ret:
             self._alt = float(ret)
 
@@ -500,17 +521,17 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
         # 1. slew to park position FIXME: allow different park
         # positions and conversions from ra/dec -> az/alt
 
-        tpl = self.get_tpl()
-        cmdid = tpl.set("TELESCOPE.READY", 0, wait=False)
+        tpl = self._tpl
+        cmd = tpl.set("TELESCOPE.READY", 0, wait=False, timeout=self["parktimeout"])
 
-        ready_state = tpl.getobject("TELESCOPE.READY_STATE")
+        ready_state = tpl.get("TELESCOPE.READY_STATE")
         start_time = time.time()
         self._abort.clear()
 
-        while ready_state > 0.0:
+        while ready_state is None or ready_state > 0.0:
             self.log.debug(f"Powering down Astelco: {ready_state}")
             old_ready_state = ready_state
-            ready_state = tpl.getobject("TELESCOPE.READY_STATE")
+            ready_state = tpl.get("TELESCOPE.READY_STATE")
             if ready_state != old_ready_state:
                 self.log.debug(f"Powering down Astelco: {ready_state}")
             if self._abort.is_set():
@@ -519,7 +540,7 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
                     "Abort parking! This will leave the telescope in an "
                     "intermediate state!"
                 )
-                tpl.set("ABORT", cmdid)
+                self._abort_quietly(cmd)
                 return False
             if time.time() > start_time + self["parktimeout"]:
                 self.log.error("Parking operation timedout!")
@@ -536,38 +557,39 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
 
         self.park_complete()
 
-        return tpl.succeeded(cmdid)
+        cmd.done(self["tpl_timeout"])
+        return cmd.ok
 
     @lock
     def unpark(self):
         if not self.is_parked():
             return True
 
-        tpl = self.get_tpl()
+        tpl = self._tpl
 
         # Checking Telescope state
-        state = tpl.getobject("TELESCOPE.READY_STATE")
+        state = tpl.get("TELESCOPE.READY_STATE")
         if state == -3:
             raise AstelcoException("Telescope in local mode. Check cabinet.")
         elif state == -2:
             raise AstelcoException("Emergency stop.")
         elif state == -1:
             raise AstelcoException("Error block telescope operation.")
-        elif 0.0 < state < 1.0:
+        elif state is not None and 0.0 < state < 1.0:
             self.log.critical("Telescope already powering up.")
             return False
 
-        cmdid = tpl.set("TELESCOPE.READY", 1, wait=False)
+        cmd = tpl.set("TELESCOPE.READY", 1, wait=False, timeout=self["parktimeout"])
 
         # 2. start tracking
         ready_state = 0.0
         start_time = time.time()
         self._abort.clear()
 
-        while ready_state < 1.0:
+        while ready_state is None or ready_state < 1.0:
             self.log.debug(f"Powering up Astelco: {ready_state}")
             old_ready_state = ready_state
-            ready_state = tpl.getobject("TELESCOPE.READY_STATE")
+            ready_state = tpl.get("TELESCOPE.READY_STATE")
 
             if ready_state != old_ready_state:
                 self.log.debug(f"Powering up Astelco: {ready_state}")
@@ -576,11 +598,11 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
                 self.log.warning(
                     "Aborting! This will leave the telescope in an intermediate state!"
                 )
-                tpl.set("ABORT", cmdid)
+                self._abort_quietly(cmd)
                 return False
             if time.time() > start_time + self["parktimeout"]:
                 self.log.error("Parking operation timedout!")
-                tpl.set("ABORT", cmdid)
+                self._abort_quietly(cmd)
                 raise AstelcoException("Unparking telescope timedout.")
 
             status = self.get_telescope_status()
@@ -602,8 +624,7 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
                     "Something wrong with the telescope. Waiting for command "
                     "completion."
                 )
-                cmd = tpl.get_cmd(cmdid)
-                if cmd["complete"]:
+                if cmd.complete:
                     self.log_status()
                     errmsg = (
                         "Something wrong happened while trying to unpark the "
@@ -618,22 +639,24 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
                     raise AstelcoException(errmsg)
                 else:
                     self.log.critical(
-                        f"Waiting cmd {cmdid} to complete. Sleeping for 6s."
+                        f"Waiting cmd {cmd.id} to complete. Sleeping for 6s."
                     )
                     time.sleep(6)
 
-            time.sleep(0.1)
+            # each pass is a few quick GETs, no longer paced by a TPL object
+            time.sleep(POLL)
 
         # 3. set location, date and time
         self._init_telescope()
 
         self.unpark_complete()
         self._parked = False
-        return tpl.succeeded(cmdid)
+        cmd.done(self["tpl_timeout"])
+        return cmd.ok
 
     def is_parked(self):
-        tpl = self.get_tpl()
-        self._parked = tpl.getobject("TELESCOPE.READY_STATE") == 0
+        tpl = self._tpl
+        self._parked = tpl.get("TELESCOPE.READY_STATE") == 0
         return self._parked
 
     # -- End   TelescopePark implementation --
@@ -643,22 +666,25 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
     def open_cover(self):
         if self.is_cover_open():
             return True
-        tpl = self.get_tpl()
-        cmdid = tpl.set("AUXILIARY.COVER.TARGETPOS", 1, wait=True)
+        tpl = self._tpl
+        cmd = tpl.set(
+            "AUXILIARY.COVER.TARGETPOS", 1, wait=False, timeout=self["parktimeout"]
+        )
 
         self.log.debug("Opening telescope cover...")
 
         ready_state = 0.0
         start_time = time.time()
-        while ready_state < 1.0:
+        while ready_state is None or ready_state < 1.0:
             self.log.debug(f"Opening telescope cover: {ready_state}")
-            ready_state = tpl.getobject("AUXILIARY.COVER.REALPOS")
+            ready_state = tpl.get("AUXILIARY.COVER.REALPOS")
             time.sleep(5.0)
             if time.time() > start_time + self["parktimeout"]:
-                tpl.set("ABORT", cmdid)
+                self._abort_quietly(cmd)
                 raise AstelcoTelescopeException("Opening telescope cover timed-out!")
 
-        return tpl.succeeded(cmdid)
+        cmd.done(self["tpl_timeout"])
+        return cmd.ok
 
     @lock
     def close_cover(self):
@@ -666,24 +692,26 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
             return True
 
         self.log.debug("Closing telescope cover...")
-        tpl = self.get_tpl()
-        cmdid = tpl.set("AUXILIARY.COVER.TARGETPOS", 0, wait=True)
+        tpl = self._tpl
+        cmd = tpl.set(
+            "AUXILIARY.COVER.TARGETPOS", 0, wait=False, timeout=self["parktimeout"]
+        )
 
         ready_state = 1.0
         start_time = time.time()
-        while ready_state > 0.0:
+        while ready_state is None or ready_state > 0.0:
             self.log.debug(f"Closing telescope cover: {ready_state}")
-            ready_state = tpl.getobject("AUXILIARY.COVER.REALPOS")
+            ready_state = tpl.get("AUXILIARY.COVER.REALPOS")
             time.sleep(5.0)
             if time.time() > start_time + self["parktimeout"]:
-                tpl.set("ABORT", cmdid)
+                self._abort_quietly(cmd)
                 raise AstelcoTelescopeException("Closing telescope cover timed-out!")
 
         return True
 
     def is_cover_open(self):
-        tpl = self.get_tpl()
-        self._open = tpl.getobject("AUXILIARY.COVER.REALPOS") == 1
+        tpl = self._tpl
+        self._open = tpl.get("AUXILIARY.COVER.REALPOS") == 1
         return self._open
 
     # -- End   TelescopeCover implementation --
@@ -698,44 +726,49 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
         self._stop_tracking()
 
     def is_tracking(self):
-        tpl = self.get_tpl()
-        return tpl.getobject("POINTING.TRACK")
+        tpl = self._tpl
+        return tpl.get("POINTING.TRACK")
 
     # -- End   TelescopeTracking implementation --
     # -- Start Utilities implementation --
 
-    def get_tpl(self):
+    def _set_quietly(self, name, value):
+        # what the old driver fired and forgot: a refusal is logged, not raised
         try:
-            p = self.get_proxy(self["tpl"])
-            if not p.ping():
-                return False
-            else:
-                return p
-        except ObjectNotFoundException:
+            self._tpl.set(name, value)
+            return True
+        except TPLException as e:
+            self.log.warning(f"Could not set {name} to {value}: {e}")
             return False
+
+    def _abort_quietly(self, cmd):
+        try:
+            self._tpl.abort(cmd)
+        except TPLException as e:
+            self.log.warning(f"Could not abort {cmd}: {e}")
 
     def get_pm_file(self):
         """
         Get Pointing Model file
         """
-        return self.get_tpl().getobject("POINTING.MODEL.FILE")
+        return self._tpl.get("POINTING.MODEL.FILE")
 
     def get_pm_file_list(self):
         """
         Get Pointing Model file list
         """
-        return self.get_tpl().getobject("POINTING.MODEL.FILE_LIST").split(",")
+        return self._tpl.get("POINTING.MODEL.FILE_LIST").split(",")
 
     def get_pm_type(self):
         """
         Get Pointing Model Type
         """
-        tpl = self.get_tpl()
-        ptm_type = tpl.getobject("POINTING.MODEL.TYPE")
+        tpl = self._tpl
+        ptm_type = tpl.get("POINTING.MODEL.TYPE")
         mtype = (
             "None"
             if ptm_type == -1
-            else tpl.getobject(f"POINTING.MODEL.DATA[{ptm_type}].NAME")
+            else tpl.get(f"POINTING.MODEL.DATA[{ptm_type}].NAME")
         )
         return ptm_type, mtype
 
@@ -744,9 +777,9 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
         Set Pointing Model Type
         """
         if pm_type in [-1, 0, 1]:
-            tpl = self.get_tpl()
+            tpl = self._tpl
             self["pointing_model_type"] = int(pm_type)
-            tpl.set("POINTING.MODEL.TYPE", int(pm_type), wait=True)
+            tpl.set("POINTING.MODEL.TYPE", int(pm_type))
             return True
         else:
             return False
@@ -755,13 +788,13 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
         """
         Get Pointing Model Quality
         """
-        return self.get_tpl().getobject("POINTING.MODEL.CALCULATE")
+        return self._tpl.get("POINTING.MODEL.CALCULATE")
 
     def list_pm(self):
         """List of all measurements currently in memory as a list of tuples
         with columns (id, name, AZ, dAZ, ZD, dZD, ROT, dROT, DOMEAZ, dDOMEAZ).
         """
-        data = self.get_tpl().getobject("POINTING.MODEL.LIST").split(";")
+        data = self._tpl.get("POINTING.MODEL.LIST").split(";")
 
         if len(data) == 1:
             return []
@@ -770,7 +803,9 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
 
     def calculate_pm(self, mode=1):
         if mode == 1 or mode == 2:
-            self.get_tpl().set("POINTING.MODEL.CALCULATE", mode, wait=True)
+            self._tpl.set(
+                "POINTING.MODEL.CALCULATE", mode, timeout=self["max_slew_time"]
+            )
             return True
         else:
             raise AstelcoException(
@@ -782,39 +817,38 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
         if filename not in flist:
             return False
         else:
-            tpl = self.get_tpl()
+            tpl = self._tpl
             self["pointing_model"] = filename
-            tpl.set("POINTING.MODEL.FILE", f'"{filename}"', wait=True)
-            tpl.set("POINTING.MODEL.LOAD", 1 if overwrite else 2, wait=True)
+            tpl.set("POINTING.MODEL.FILE", f'"{filename}"')
+            tpl.set("POINTING.MODEL.LOAD", 1 if overwrite else 2)
             return True
 
     def clear_pm_list(self):
-        self.get_tpl().set("POINTING.MODEL.CLEAR", 1)
+        self._tpl.set("POINTING.MODEL.CLEAR", 1)
 
     def add_pm(self, name=""):
-        tpl = self.get_tpl()
-        cmdid = tpl.set("POINTING.MODEL.ADD", f'"{name}"', wait=True)
-        cmd = tpl.get_cmd(cmdid)
-        return cmd["ok"]
+        cmd = self._tpl.set("POINTING.MODEL.ADD", f'"{name}"', wait=False)
+        cmd.done(self["tpl_timeout"])
+        return cmd.ok
 
     def get_ps_orientation(self):
         """
         Get Pointing Setup Orientation
         """
-        tpl = self.get_tpl()
-        orient_id = tpl.getobject("POINTING.SETUP.ORIENTATION")
+        tpl = self._tpl
+        orient_id = tpl.get("POINTING.SETUP.ORIENTATION")
         orient = (
             "NORMAL" if orient_id == 0 else "REVERSE" if orient_id == 1 else "AUTOMATIC"
         )
         return orient_id if orient_id in [0, 1, 2] else 2, orient
 
     def set_ps_orientation(self, orientation):
-        tpl = self.get_tpl()
+        tpl = self._tpl
         try:
             orient = int(orientation)
             # set to automatic if out of range
             orient = orient if orient in [0, 1, 2] else 2
-            if orient != tpl.getobject("POINTING.SETUP.ORIENTATION"):
+            if orient != tpl.get("POINTING.SETUP.ORIENTATION"):
                 tpl.set("POINTING.SETUP.ORIENTATION", orient)
                 self["pointing_setup_orientation"] = orient
         except Exception as e:
@@ -824,8 +858,8 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
         """
         Get Pointing Setup Optimization
         """
-        tpl = self.get_tpl()
-        optim_id = tpl.getobject("POINTING.SETUP.OPTIMIZATION")
+        tpl = self._tpl
+        optim_id = tpl.get("POINTING.SETUP.OPTIMIZATION")
         optim = (
             "NO OPTIMIZATION"
             if optim_id == 0
@@ -842,9 +876,9 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
 
     @lock
     def get_align_mode(self):
-        tpl = self.get_tpl()
+        tpl = self._tpl
 
-        ret = tpl.getobject("TELESCOPE.CONFIG.MOUNTOPTIONS")
+        ret = tpl.get("TELESCOPE.CONFIG.MOUNTOPTIONS")
 
         if not ret or ret not in ("AZ-ZD", "ZD-ZD", "HA-DEC"):
             raise AstelcoException(
@@ -867,9 +901,9 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
         self._slewing = True
         self._abort.clear()
 
-        tpl = self.get_tpl()
+        tpl = self._tpl
         # slew
-        slew_time = tpl.getobject("POINTING.SLEWTIME")
+        slew_time = tpl.get("POINTING.SLEWTIME")
         self.log.info(f"Time to slew to RA/Dec is reported to be {slew_time} s")
 
         target_ra, target_dec, target_epoch = self.get_target_ra_dec()
@@ -895,8 +929,8 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
         self._slewing = True
         self._abort.clear()
 
-        tpl = self.get_tpl()
-        slew_time = tpl.getobject("POINTING.SLEWTIME")
+        tpl = self._tpl
+        slew_time = tpl.get("POINTING.SLEWTIME")
 
         self.log.debug(f"Time to slew to Alt/Az is reported to be {slew_time} s.")
 
@@ -935,20 +969,18 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
     ):
         self.slew_begin(target_ra, target_dec, epoch)
         # todo: raise an exception if telescope is parked
-        tpl = self.get_tpl()
+        tpl = self._tpl
         # Set offset to zero
         if abs(self._get_offset(Direction.N)) > 0:
-            tpl.set("POSITION.INSTRUMENTAL.DEC.OFFSET", 0.0, wait=True)
+            tpl.set("POSITION.INSTRUMENTAL.DEC.OFFSET", 0.0)
         if abs(self._get_offset(Direction.W)) > 0:
-            tpl.set("POSITION.INSTRUMENTAL.HA.OFFSET", 0.0, wait=True)
+            tpl.set("POSITION.INSTRUMENTAL.HA.OFFSET", 0.0)
 
         self.log.debug("SEND: POINTING.TRACK 2")
-        cmdid = tpl.set("POINTING.TRACK", 2, wait=False)
+        cmd = tpl.set("POINTING.TRACK", 2, wait=False, timeout=self["max_slew_time"])
         self.log.debug("PASSED")
 
-        cmd = tpl.get_cmd(cmdid)
-
-        while not cmd["complete"]:
+        while not cmd.done(POLL):
             if not self.check_limits():
                 return TelescopeStatus.ABORTED
 
@@ -989,14 +1021,10 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
 
                 slew_time += slew_time
 
-            cmd = tpl.get_cmd(cmdid)
-
         # Checks that command completed successfully
-        if cmd["status"] != "COMPLETE":
-            self.log.error(f"Command completed with status {cmd['status']}")
-            raise CantPointScopeException(
-                f"Command completed with status {cmd['status']}"
-            )
+        if not cmd.ok:
+            self.log.error(f"Command failed: {cmd.error}")
+            raise CantPointScopeException(f"Command failed: {cmd.error}")
 
         self.log.debug("Wait slew to complete...")
 
@@ -1044,10 +1072,11 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
 
                 slew_time += slew_time
 
-            dec_state = tpl.getobject("POSITION.INSTRUMENTAL.DEC.MOTION_STATE")
-            ha_state = tpl.getobject("POSITION.INSTRUMENTAL.DEC.MOTION_STATE")
-
-            mstate = tpl.getobject("TELESCOPE.MOTION_STATE")
+            dec_state, ha_state, mstate = tpl.get(
+                "POSITION.INSTRUMENTAL.DEC.MOTION_STATE",
+                "POSITION.INSTRUMENTAL.DEC.MOTION_STATE",
+                "TELESCOPE.MOTION_STATE",
+            )
 
             self.log.debug(
                 f"MSTATE: {mstate} ({bin(mstate)}) dec= {bin(dec_state)} "
@@ -1071,19 +1100,18 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
                 self.log.debug("Slew finished...")
                 return TelescopeStatus.OK
 
-            cmd = tpl.get_cmd(cmdid)
+            # TSI answers in milliseconds: without a pause this loop floods it
+            self._abort.wait(POLL)
 
     def _start_tracking(self, start_time, slew_time=-1):
-        tpl = self.get_tpl()
+        tpl = self._tpl
         self.log.debug("SEND: POINTING.TRACK 1")
-        cmdid = tpl.set("POINTING.TRACK", 1, wait=True)
+        cmd = tpl.set("POINTING.TRACK", 1, wait=False, timeout=self["max_slew_time"])
         self.log.debug("PASSED")
-
-        cmd = tpl.get_cmd(cmdid)
 
         self.log.debug("Wait for telescope to stabilize...")
 
-        while not cmd["complete"]:
+        while not cmd.done(POLL):
             if not self.check_limits():
                 return TelescopeStatus.ABORTED
 
@@ -1103,7 +1131,9 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
                 self.log.warning("Estimated slewtime has passed...")
                 slew_time += slew_time
 
-            cmd = tpl.get_cmd(cmdid)
+        if not cmd.ok:
+            self._slewing = False
+            raise CantPointScopeException(f"Could not start tracking: {cmd.error}")
 
         status = self.get_telescope_status()
 
@@ -1126,17 +1156,17 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
         return TelescopeStatus.OK
 
     def _stop_tracking(self):
-        tpl = self.get_tpl()
-        cmdid = tpl.set("POINTING.TRACK", 0, wait=True)
+        cmd = self._tpl.set("POINTING.TRACK", 0, wait=False)
+        cmd.done(self["tpl_timeout"])
         self._tracking = False
-        return tpl.succeeded(cmdid)
+        return cmd.ok
 
     def _get_offset(self, direction):
-        tpl = self.get_tpl()
+        tpl = self._tpl
         if direction == Direction.E or direction == Direction.W:
-            return tpl.getobject("POSITION.INSTRUMENTAL.HA.OFFSET")
+            return tpl.get("POSITION.INSTRUMENTAL.HA.OFFSET")
         elif direction == Direction.N or direction == Direction.S:
-            return tpl.getobject("POSITION.INSTRUMENTAL.DEC.OFFSET")
+            return tpl.get("POSITION.INSTRUMENTAL.DEC.OFFSET")
         else:
             return 0
 
@@ -1148,27 +1178,23 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
 
         self.log.debug(f"Current offset: {current_offset} | Requested: {offset}")
 
-        tpl = self.get_tpl()
+        tpl = self._tpl
 
         cos_dec = math.cos(math.radians(self.get_dec()))
 
         if direction == Direction.W:
             off = current_offset - offset / 3600.0 * cos_dec
-            tpl.set("POSITION.INSTRUMENTAL.HA.OFFSET", off, wait=True)
+            tpl.set("POSITION.INSTRUMENTAL.HA.OFFSET", off)
         elif direction == Direction.E:
             off = current_offset + offset / 3600.0 * cos_dec
-            tpl.set("POSITION.INSTRUMENTAL.HA.OFFSET", off, wait=True)
+            tpl.set("POSITION.INSTRUMENTAL.HA.OFFSET", off)
         elif direction == Direction.N:
             tpl.set(
-                "POSITION.INSTRUMENTAL.DEC.OFFSET",
-                current_offset + offset / 3600.0,
-                wait=True,
+                "POSITION.INSTRUMENTAL.DEC.OFFSET", current_offset + offset / 3600.0
             )
         elif direction == Direction.S:
             tpl.set(
-                "POSITION.INSTRUMENTAL.DEC.OFFSET",
-                current_offset - offset / 3600.0,
-                wait=True,
+                "POSITION.INSTRUMENTAL.DEC.OFFSET", current_offset - offset / 3600.0
             )
 
         return True
@@ -1196,9 +1222,7 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
 
     @lock
     def stop_move_all(self):
-        tpl = self.get_tpl()
-        tpl.set("TELESCOPE.STOP", 1, wait=True)
-        return True
+        return self._set_quietly("TELESCOPE.STOP", 1)
 
     @lock
     def set_target_ra_dec(self, ra: float, dec: float):
@@ -1216,53 +1240,53 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
 
     @lock
     def get_target_ra(self) -> float:
-        tpl = self.get_tpl()
-        return tpl.getobject("OBJECT.EQUATORIAL.RA")
+        tpl = self._tpl
+        return tpl.get("OBJECT.EQUATORIAL.RA")
 
     @lock
     def set_target_ra(self, ra: float):
-        tpl = self.get_tpl()
-        cmdid = tpl.set("OBJECT.EQUATORIAL.RA", float(ra), wait=True)
-
-        if not tpl.succeeded(cmdid):
-            raise AstelcoException(f"Invalid RA '{ra}'")
+        tpl = self._tpl
+        try:
+            tpl.set("OBJECT.EQUATORIAL.RA", float(ra))
+        except TPLCommandError as e:
+            raise AstelcoException(f"Invalid RA '{ra}'") from e
 
         return True
 
     @lock
     def set_target_dec(self, dec: float):
-        tpl = self.get_tpl()
-        cmdid = tpl.set("OBJECT.EQUATORIAL.DEC", float(dec), wait=True)
-
-        if not tpl.succeeded(cmdid):
-            raise AstelcoException(f"Invalid DEC '{dec}'")
+        tpl = self._tpl
+        try:
+            tpl.set("OBJECT.EQUATORIAL.DEC", float(dec))
+        except TPLCommandError as e:
+            raise AstelcoException(f"Invalid DEC '{dec}'") from e
 
         return True
 
     @lock
     def get_target_dec(self) -> float:
-        tpl = self.get_tpl()
-        return tpl.getobject("OBJECT.EQUATORIAL.DEC")
+        tpl = self._tpl
+        return tpl.get("OBJECT.EQUATORIAL.DEC")
 
     @lock
     def get_target_epoch(self) -> float:
-        tpl = self.get_tpl()
-        return tpl.getobject("OBJECT.EQUATORIAL.EPOCH")
+        tpl = self._tpl
+        return tpl.get("OBJECT.EQUATORIAL.EPOCH")
 
     @lock
     def set_target_epoch(self, epoch: float):
-        tpl = self.get_tpl()
-        cmdid = tpl.set("OBJECT.EQUATORIAL.EPOCH", float(epoch), wait=True)
-
-        if not tpl.succeeded(cmdid):
-            raise AstelcoException(f"Invalid EPOCH '{epoch}'")
+        tpl = self._tpl
+        try:
+            tpl.set("OBJECT.EQUATORIAL.EPOCH", float(epoch))
+        except TPLCommandError as e:
+            raise AstelcoException(f"Invalid EPOCH '{epoch}'") from e
 
         return True
 
     @lock
     def get_parallactic_angle(self) -> float:
-        tpl = self.get_tpl()
-        ret = tpl.getobject("POSITION.EQUATORIAL.PARALLACTIC_ANGLE")
+        tpl = self._tpl
+        ret = tpl.get("POSITION.EQUATORIAL.PARALLACTIC_ANGLE")
         return float(ret) if ret is not None else -1.0
 
     def get_target_alt(self) -> float:
@@ -1270,11 +1294,11 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
 
     @lock
     def set_target_alt(self, alt: float):
-        tpl = self.get_tpl()
-        cmdid = tpl.set("OBJECT.HORIZONTAL.ALT", float(alt), wait=True)
-
-        if not tpl.succeeded(cmdid):
-            raise AstelcoException(f"Invalid Altitude '{alt}'")
+        tpl = self._tpl
+        try:
+            tpl.set("OBJECT.HORIZONTAL.ALT", float(alt))
+        except TPLCommandError as e:
+            raise AstelcoException(f"Invalid Altitude '{alt}'") from e
 
         self._target_alt = float(alt)
 
@@ -1292,11 +1316,11 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
             else:
                 az = az + 180
 
-        tpl = self.get_tpl()
-        cmdid = tpl.set("OBJECT.HORIZONTAL.AZ", az, wait=True)
-
-        if not tpl.succeeded(cmdid):
-            raise AstelcoException(f"Invalid Azimuth '{az}'")
+        tpl = self._tpl
+        try:
+            tpl.set("OBJECT.HORIZONTAL.AZ", az)
+        except TPLCommandError as e:
+            raise AstelcoException(f"Invalid Azimuth '{az}'") from e
 
         self._target_az = az
 
@@ -1321,38 +1345,40 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
 
     @lock
     def get_lat(self) -> float:
-        tpl = self.get_tpl()
-        return tpl.getobject("POINTING.SETUP.LOCAL.LATITUDE")
+        tpl = self._tpl
+        return tpl.get("POINTING.SETUP.LOCAL.LATITUDE")
 
     @lock
     def set_lat(self, lat):
         lat_float = self._degrees(lat)
 
-        tpl = self.get_tpl()
-        cmdid = tpl.set("POINTING.SETUP.LOCAL.LATITUDE", lat_float, wait=True)
-        if not tpl.succeeded(cmdid):
-            raise AstelcoException(f"Invalid Latitude '{lat}' ('{lat_float}')")
+        tpl = self._tpl
+        try:
+            tpl.set("POINTING.SETUP.LOCAL.LATITUDE", lat_float)
+        except TPLCommandError as e:
+            raise AstelcoException(f"Invalid Latitude '{lat}' ('{lat_float}')") from e
         return True
 
     @lock
     def get_long(self) -> float:
-        tpl = self.get_tpl()
-        return tpl.getobject("POINTING.SETUP.LOCAL.LONGITUDE")
+        tpl = self._tpl
+        return tpl.get("POINTING.SETUP.LOCAL.LONGITUDE")
 
     @lock
     def set_long(self, coord):
         long_float = self._degrees(coord)
-        tpl = self.get_tpl()
+        tpl = self._tpl
 
-        cmdid = tpl.set("POINTING.SETUP.LOCAL.LONGITUDE", long_float, wait=True)
-        if not tpl.succeeded(cmdid):
-            raise AstelcoException(f"Invalid Longitude '{long_float}'")
+        try:
+            tpl.set("POINTING.SETUP.LOCAL.LONGITUDE", long_float)
+        except TPLCommandError as e:
+            raise AstelcoException(f"Invalid Longitude '{long_float}'") from e
         return True
 
     @lock
     def get_date(self):
-        tpl = self.get_tpl()
-        timef = time.mktime(time.localtime(tpl.getobject("POSITION.LOCAL.UTC")))
+        tpl = self._tpl
+        timef = time.mktime(time.localtime(tpl.get("POSITION.LOCAL.UTC")))
         return dt.datetime.fromtimestamp(timef).date()
 
     @lock
@@ -1361,8 +1387,8 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
 
     @lock
     def get_local_time(self):
-        tpl = self.get_tpl()
-        timef = time.mktime(time.localtime(tpl.getobject("POSITION.LOCAL.UTC")))
+        tpl = self._tpl
+        timef = time.mktime(time.localtime(tpl.get("POSITION.LOCAL.UTC")))
         return dt.datetime.fromtimestamp(timef).time()
 
     @lock
@@ -1371,8 +1397,8 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
 
     @lock
     def get_local_sidereal_time(self) -> float:
-        tpl = self.get_tpl()
-        return tpl.getobject("POSITION.LOCAL.SIDEREAL_TIME")
+        tpl = self._tpl
+        return tpl.get("POSITION.LOCAL.SIDEREAL_TIME")
 
     @lock
     def set_local_sidereal_time(self, local):
@@ -1411,14 +1437,18 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
 
         :return: AstelcoTelescopeStatus{Enum}
         """
-        status = None
+        tpl = self._tpl
 
-        tpl = self.get_tpl()
-
-        while not status:
-            status = tpl.getobject("TELESCOPE.STATUS.GLOBAL")
-            if status == 0:
-                return AstelcoTelescopeStatus.OK
+        # a FAILED reading is retried a few times, not forever
+        for _ in range(3):
+            status = tpl.get("TELESCOPE.STATUS.GLOBAL")
+            if status is not None:
+                break
+            time.sleep(POLL)
+        else:
+            raise AstelcoTelescopeException("TSI did not report the telescope status")
+        if status == 0:
+            return AstelcoTelescopeStatus.OK
 
         if status == -2:
             return AstelcoTelescopeStatus.NoLICENSE
@@ -1437,9 +1467,9 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
         return AstelcoTelescopeStatus.OK
 
     def log_status(self):
-        tpl = self.get_tpl()
+        tpl = self._tpl
 
-        status_list = tpl.getobject("TELESCOPE.STATUS.LIST")
+        status_list = tpl.get("TELESCOPE.STATUS.LIST") or ""
         # TODO: Improve separation of information for logging
         for group in status_list.split(","):
             self.log.debug(group)
@@ -1456,16 +1486,16 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
         """
 
         # Get GLOBAL STATUS
-        tpl = self.get_tpl()
+        tpl = self._tpl
 
-        status = tpl.getobject("TELESCOPE.STATUS.GLOBAL")
-        if status > 0:
+        status = tpl.get("TELESCOPE.STATUS.GLOBAL")
+        if status and status > 0:
             self.log.debug("Telescope status not OK... Trying to acknowledge...")
             # writing GLOBAL status to CLEAR is how you acknowledge
-            tpl.set("TELESCOPE.STATUS.CLEAR", status)
+            self._set_quietly("TELESCOPE.STATUS.CLEAR", status)
             # if GLOBAL is zero, than acknowledge worked
             oldstatus = status
-            status = tpl.getobject("TELESCOPE.STATUS.GLOBAL")
+            status = tpl.get("TELESCOPE.STATUS.GLOBAL")
 
             self.log.debug(f"Telescope status: {oldstatus} | Global status: {status}")
             if status == 0:
@@ -1479,16 +1509,16 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
             return True
 
     def getobject(self, obj):
-        tpl = self.get_tpl()
-        return tpl.getobject(obj)
+        return self._tpl.get(obj)
 
     def set(self, obj, value, wait=False, binary=False):
-        tpl = self.get_tpl()
-        return tpl.set(obj, value, wait=wait, binary=binary)
+        if binary:
+            raise AstelcoException("Binary SET is not supported.")
+        return self._tpl.set(obj, value, wait=wait).as_dict()
 
     def get_commands_sent(self):
-        tpl = self.get_tpl()
-        return tpl.get_commands()
+        # the commands still in flight: completed ones are not kept
+        return self._tpl.in_flight()
 
     def get_sensors(self):
         return self.sensors
@@ -1499,18 +1529,23 @@ class AstelcoTelescope(TelescopeBase, TelescopeCover, TelescopePier):
             ("SENSTIME", str(dt.datetime.now()), "Last time sensors where updated.")
         ]
 
-        tpl = self.get_tpl()
+        fields = [
+            f"AUXILIARY.SENSOR[{n + 1}].{field}"
+            for n in range(int(self["sensors"]))
+            for field in ("DESCRIPTION", "VALUE", "UNITY")
+        ]
+        # every sensor in one round trip
+        values = self._tpl.get(*fields) if fields else ()
 
-        for n in range(int(self["sensors"])):
-            description = tpl.getobject(f"AUXILIARY.SENSOR[{n + 1}].DESCRIPTION")
+        for n in range(0, len(values), 3):
+            description, value, unit = values[n : n + 3]
 
+            # TSI's error words (FAILED, DIMENSION, ...) come back as None
             if not description:
                 continue
             elif "FAILED" in description:
                 continue
 
-            value = tpl.getobject(f"AUXILIARY.SENSOR[{n + 1}].VALUE")
-            unit = tpl.getobject(f"AUXILIARY.SENSOR[{n + 1}].UNITY")
             sensors.append((description, value, unit))
 
         self.sensors = sensors

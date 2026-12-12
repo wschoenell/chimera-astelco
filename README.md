@@ -5,16 +5,12 @@ Chimera plugin for ASTELCO telescope systems (TPL2 protocol)
 This is a plugin for the [Chimera observatory control system](https://github.com/astroufsc/chimera).
 It provides telescope, dome and focuser (hexapod) drivers for ASTELCO
 telescope systems controlled through the TSI software using the TPL2
-protocol over telnet.
+protocol over TCP.
 
 ## Usage
 
-The ASTELCO drivers come with a new type of instrument, `TPL`, which is
-responsible for the communication with the TSI system. In order for the
-drivers to work, at least one TPL instrument must be defined. The user may
-either use one TPL for all instruments or a TPL for each instrument (see
-below how to configure them). The latter may be useful to avoid the single
-point of failure, though experience shows that when one fails, all fails.
+Each driver opens its own TPL2 session with TSI, configured with the
+`tpl_*` keys below. There is no separate TPL instrument to define.
 
 ## Installation
 
@@ -35,31 +31,27 @@ Add the following to your `chimera.config` file:
 
 ```yaml
 instruments:
-    - name: TPLConn01
-      type: TPL
-      user: admin
-      password: admin
-      tpl_host: 127.0.0.1 # Host IP
-      tpl_port: 65432 # Host port
-
-    - name: TPLConn02
-      type: TPL
-      user: admin
-      password: admin
-      tpl_host: 127.0.0.1 # Host IP
-      tpl_port: 65432 # Host port
-
     - name: MyTelescope
       type: AstelcoTelescope
-      tpl: /TPL/TPLConn01
+      tpl_host: 127.0.0.1 # TSI host
+      tpl_port: 65432 # TSI port
+      tpl_user: admin
+      tpl_password: admin
+      tpl_timeout: 10 # seconds to wait for a reply, unless a command sets its own
 
     - name: MyFocuser
       type: AstelcoFocuser
-      tpl: /TPL/TPLConn01 # uses same TPL as the telescope
+      tpl_host: 127.0.0.1
+      tpl_port: 65432
+      tpl_user: admin
+      tpl_password: admin
 
     - name: MyDome
       type: AstelcoDome
-      tpl: /TPL/TPLConn02 # uses a different TPL
+      tpl_host: 127.0.0.1
+      tpl_port: 65432
+      tpl_user: admin
+      tpl_password: admin
 ```
 
 Notes:
@@ -68,8 +60,18 @@ Notes:
   manager's `Site`.
 - In Track mode (TSI `POINTING.SETUP.DOME.SYNCMODE` not 0) AsTelOS moves the
   dome itself; the driver's control loop does not queue dome slews.
-- `TPL.get_cmd(cmdid)` returns a plain dict (`complete`, `ok`, `status`,
-  `data`, ...), so it works over the bus.
+- Every TPL call has a timeout. When the connection drops, the commands in
+  flight fail and none is sent again; the next call logs in again, no more
+  often than every 5 seconds while TSI is down.
+- TSI's error values (`FAILED n`, `UNKNOWN`, `DIMENSION`) read as `None`, so
+  `get_sensors()` leaves out sensors TSI does not have. A SET that TSI answers
+  with an error raises.
+- A hexapod move returns when TSI completes the offset SET, that is when the
+  hexapod has stopped, or raises after the focuser's `move_timeout`.
+- The telescope's `set()` and `get_commands_sent()` return plain dicts, so
+  they work over the bus.
+- Logging at level 5, below DEBUG, records every TPL line, with the password
+  masked.
 
 
 

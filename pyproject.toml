@@ -23,9 +23,6 @@ packages = ["src/chimera_astelco"]
 [tool.ruff]
 line-length = 88
 target-version = "py313"
-# vendored copy of the stdlib telnetlib module, kept as close to upstream as
-# possible
-extend-exclude = ["src/chimera_astelco/_telnetlib.py"]
 
 [tool.ruff.lint]
 select = ["N", "I", "UP", "F"]
