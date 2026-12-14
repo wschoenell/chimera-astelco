@@ -134,6 +134,14 @@ def test_dome_in_track_mode_leaves_the_dome_to_the_tsi(
     assert tsi.store["POINTING.SETUP.DOME.SYNCMODE"] == 4
 
 
+def test_dome_metadata_reports_the_live_mode(astelco):
+    dome = astelco.dome()
+    for switch, mode in ((dome.track, Mode.Track), (dome.stand, Mode.Stand)):
+        switch()
+        cards = {card[0]: card[1] for card in dome.get_metadata(None)}
+        assert cards["DOME_TRK"] == str(mode)
+
+
 def test_focuser_metadata_has_one_card_per_key(astelco):
     foc = astelco.focuser()
     keys = [card[0] for card in foc.get_metadata(None)]
